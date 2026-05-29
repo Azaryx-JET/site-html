@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 const CYBERHUB_ROOT = __DIR__ . '/..';
 
+/**
+ * Charge la configuration applicative depuis data/config.json.
+ * Les valeurs par défaut gardent CyberHub en mode local-only si le fichier est absent ou invalide.
+ */
 function load_config(): array
 {
     $defaults = [
@@ -29,9 +33,49 @@ function load_config(): array
     return array_replace($defaults, $config);
 }
 
+/** Échappement HTML systématique pour tout contenu dynamique affiché. */
 function e(string $value): string
 {
     return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+
+function start_secure_session(): void
+{
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        return;
+    }
+
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path' => '/',
+        'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+        'httponly' => true,
+        'samesite' => 'Strict',
+    ]);
+
+    session_start();
+}
+
+
+function csrf_token(): string
+{
+    start_secure_session();
+
+    if (empty($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+
+    return $_SESSION['csrf_token'];
+}
+
+function verify_csrf_token(string $token): bool
+{
+    start_secure_session();
+
+    return isset($_SESSION['csrf_token'])
+        && is_string($_SESSION['csrf_token'])
+        && hash_equals($_SESSION['csrf_token'], $token);
 }
 
 function redirect(string $path): never
@@ -40,9 +84,26 @@ function redirect(string $path): never
     exit;
 }
 
+function json_response(array $payload, int $status = 200): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 function forbidden_chars_present(string $value): bool
 {
     return preg_match('/[;&|`$><]/', $value) === 1;
+}
+
+function command_exists(string $command): bool
+{
+    if (!preg_match('/^[a-zA-Z0-9._-]+$/', $command)) {
+        return false;
+    }
+
+    return trim((string) shell_exec('command -v ' . escapeshellarg($command) . ' 2>/dev/null')) !== '';
 }
 
 function is_private_ip(string $ip): bool
@@ -96,6 +157,7 @@ function is_local_cidr(string $target): bool
 
     [$network, $broadcast, $prefix] = $range;
 
+    // Garde-fou volontaire : pas de réseau plus large qu'un /24 en v1.
     if ($prefix < 24) {
         return false;
     }
@@ -111,6 +173,10 @@ function is_allowed_domain(string $target, array $config): bool
     return in_array($host, $allowed, true);
 }
 
+/**
+ * Valide une cible de scan sans jamais accepter de commande libre.
+ * En mode local_only, seules les IP privées/locales, CIDR privés /24+ ou domaines explicitement listés sont acceptés.
+ */
 function validate_scan_target(string $target, array $config): array
 {
     $target = trim($target);
@@ -187,7 +253,22 @@ function append_scan_index(array $entry): void
     }
 
     array_unshift($items, $entry);
-    file_put_contents($path, json_encode($items, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    file_put_contents($path, json_encode($items, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
+}
+
+function get_scan_index(): array
+{
+    $path = CYBERHUB_ROOT . '/data/scans.json';
+    if (!is_file($path)) {
+        return [];
+    }
+
+    $decoded = json_decode(file_get_contents($path) ?: '[]', true);
+    if (!is_array($decoded)) {
+        return [];
+    }
+
+    return array_values(array_filter($decoded, static fn ($entry) => is_array($entry)));
 }
 
 function list_result_files(): array
@@ -204,7 +285,7 @@ function list_result_files(): array
         }
 
         foreach (glob($directory . '/*') ?: [] as $file) {
-            if (!is_file($file)) {
+            if (!is_file($file) || basename($file) === '.htaccess' || basename($file) === '.gitkeep') {
                 continue;
             }
 
@@ -222,4 +303,207 @@ function list_result_files(): array
     usort($files, static fn ($a, $b) => $b['date'] <=> $a['date']);
 
     return $files;
+}
+
+function get_scan_history(): array
+{
+    $indexed = get_scan_index();
+    $byFile = [];
+
+    foreach (list_result_files() as $file) {
+        $byFile[$file['path']] = $file;
+    }
+
+    $history = [];
+    foreach ($indexed as $entry) {
+        $file = (string) ($entry['file'] ?? '');
+        $fileInfo = $byFile[$file] ?? null;
+        $history[] = [
+            'date' => (string) ($entry['date'] ?? ''),
+            'timestamp' => strtotime((string) ($entry['date'] ?? '')) ?: ($fileInfo['date'] ?? 0),
+            'tool' => (string) ($entry['tool'] ?? 'inconnu'),
+            'mode' => (string) ($entry['mode'] ?? ''),
+            'target' => (string) ($entry['target'] ?? 'inconnue'),
+            'file' => $file,
+            'size' => $fileInfo['size'] ?? 0,
+            'return_code' => $entry['return_code'] ?? null,
+        ];
+        unset($byFile[$file]);
+    }
+
+    foreach ($byFile as $file) {
+        $history[] = [
+            'date' => date('c', $file['date']),
+            'timestamp' => $file['date'],
+            'tool' => $file['type'],
+            'mode' => '',
+            'target' => 'non indexé',
+            'file' => $file['path'],
+            'size' => $file['size'],
+            'return_code' => null,
+        ];
+    }
+
+    usort($history, static fn ($a, $b) => ($b['timestamp'] ?? 0) <=> ($a['timestamp'] ?? 0));
+
+    return $history;
+}
+
+function format_bytes(int|float $bytes): string
+{
+    $units = ['o', 'Ko', 'Mo', 'Go', 'To'];
+    $value = (float) $bytes;
+    $index = 0;
+
+    while ($value >= 1024 && $index < count($units) - 1) {
+        $value /= 1024;
+        $index++;
+    }
+
+    return sprintf($index === 0 ? '%.0f %s' : '%.1f %s', $value, $units[$index]);
+}
+
+function format_duration(int $seconds): string
+{
+    $days = intdiv($seconds, 86400);
+    $seconds %= 86400;
+    $hours = intdiv($seconds, 3600);
+    $seconds %= 3600;
+    $minutes = intdiv($seconds, 60);
+
+    if ($days > 0) {
+        return sprintf('%dj %02dh %02dmin', $days, $hours, $minutes);
+    }
+
+    return sprintf('%02dh %02dmin', $hours, $minutes);
+}
+
+function read_first_line(string $path): ?string
+{
+    if (!is_readable($path)) {
+        return null;
+    }
+
+    $line = fgets(fopen($path, 'rb'));
+    return $line === false ? null : trim($line);
+}
+
+function get_service_status(string $service): string
+{
+    $allowed = ['apache2', 'ssh', 'docker'];
+    if (!in_array($service, $allowed, true) || !command_exists('systemctl')) {
+        return 'indisponible';
+    }
+
+    $status = trim((string) shell_exec('systemctl is-active ' . escapeshellarg($service) . ' 2>/dev/null'));
+    return $status !== '' ? $status : 'indisponible';
+}
+
+function get_service_statuses(): array
+{
+    return [
+        'Apache' => get_service_status('apache2'),
+        'SSH' => get_service_status('ssh'),
+        'Docker' => get_service_status('docker'),
+    ];
+}
+
+function get_uptime_seconds(): ?int
+{
+    $line = read_first_line('/proc/uptime');
+    if ($line === null) {
+        return null;
+    }
+
+    $parts = explode(' ', $line);
+    return isset($parts[0]) ? (int) floor((float) $parts[0]) : null;
+}
+
+function get_memory_info(): array
+{
+    $info = ['total' => null, 'available' => null, 'used' => null, 'percent' => null];
+    if (!is_readable('/proc/meminfo')) {
+        return $info;
+    }
+
+    $values = [];
+    foreach (file('/proc/meminfo', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+        if (preg_match('/^(MemTotal|MemAvailable):\s+(\d+)\s+kB$/', $line, $matches)) {
+            $values[$matches[1]] = (int) $matches[2] * 1024;
+        }
+    }
+
+    if (isset($values['MemTotal'], $values['MemAvailable']) && $values['MemTotal'] > 0) {
+        $info['total'] = $values['MemTotal'];
+        $info['available'] = $values['MemAvailable'];
+        $info['used'] = $values['MemTotal'] - $values['MemAvailable'];
+        $info['percent'] = round(($info['used'] / $values['MemTotal']) * 100, 1);
+    }
+
+    return $info;
+}
+
+function get_temperature(): ?float
+{
+    foreach (glob('/sys/class/thermal/thermal_zone*/temp') ?: [] as $path) {
+        $raw = read_first_line($path);
+        if ($raw !== null && is_numeric($raw)) {
+            $value = (float) $raw;
+            return $value > 1000 ? round($value / 1000, 1) : round($value, 1);
+        }
+    }
+
+    return null;
+}
+
+function get_system_metrics(): array
+{
+    $load = sys_getloadavg() ?: [null, null, null];
+    $diskTotal = disk_total_space(CYBERHUB_ROOT) ?: null;
+    $diskFree = disk_free_space(CYBERHUB_ROOT) ?: null;
+    $diskUsed = ($diskTotal !== null && $diskFree !== null) ? $diskTotal - $diskFree : null;
+
+    return [
+        'cpu_load' => $load,
+        'memory' => get_memory_info(),
+        'disk' => [
+            'total' => $diskTotal,
+            'free' => $diskFree,
+            'used' => $diskUsed,
+            'percent' => ($diskTotal && $diskUsed !== null) ? round(($diskUsed / $diskTotal) * 100, 1) : null,
+        ],
+        'temperature' => get_temperature(),
+        'uptime_seconds' => get_uptime_seconds(),
+        'services' => get_service_statuses(),
+        'writable' => [
+            'data' => is_writable(CYBERHUB_ROOT . '/data'),
+            'scans' => is_writable(CYBERHUB_ROOT . '/scans'),
+            'reports' => is_writable(CYBERHUB_ROOT . '/reports'),
+        ],
+        'tools' => [
+            'nmap' => command_exists('nmap'),
+        ],
+    ];
+}
+
+function safe_download_path(string $relativePath): ?string
+{
+    $relativePath = ltrim($relativePath, '/');
+    if (!preg_match('#^(scans|reports)/[a-zA-Z0-9._-]+$#', $relativePath)) {
+        return null;
+    }
+
+    $absolute = realpath(CYBERHUB_ROOT . '/' . $relativePath);
+    if ($absolute === false || !is_file($absolute)) {
+        return null;
+    }
+
+    $allowedRoots = [realpath(CYBERHUB_ROOT . '/scans'), realpath(CYBERHUB_ROOT . '/reports')];
+    foreach ($allowedRoots as $root) {
+        if ($root !== false && str_starts_with($absolute, $root . DIRECTORY_SEPARATOR)) {
+            return $absolute;
+        }
+    }
+
+    return null;
 }

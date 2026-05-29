@@ -6,22 +6,19 @@ require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 
 render_header('Blue Team', 'blue');
-$checks = [
-    'Apache' => trim((string) shell_exec('command -v systemctl >/dev/null 2>&1 && systemctl is-active apache2 2>/dev/null')) ?: 'indisponible',
-    'SSH' => trim((string) shell_exec('command -v systemctl >/dev/null 2>&1 && systemctl is-active ssh 2>/dev/null')) ?: 'indisponible',
-    'Docker' => trim((string) shell_exec('command -v systemctl >/dev/null 2>&1 && systemctl is-active docker 2>/dev/null')) ?: 'indisponible',
-];
+$checks = get_service_statuses();
 ?>
 <section class="grid cards-grid">
     <?php foreach ($checks as $service => $status): ?>
         <article class="card">
             <h2><?= e($service) ?></h2>
-            <p><span class="badge"><?= e($status) ?></span></p>
+            <p><span class="badge status-<?= e($status) ?>"><?= e($status) ?></span></p>
         </article>
     <?php endforeach; ?>
 </section>
 <section class="panel">
-    <h2>Logs</h2>
-    <p>Lecture des derniers logs Apache/auth.log à ajouter selon les permissions du serveur web. Aucun sudo ne sera appelé depuis PHP.</p>
+    <h2>Monitoring</h2>
+    <p>Les métriques système détaillées sont disponibles dans la page dédiée. Les logs Apache/auth.log seront ajoutés uniquement si les permissions Linux permettent une lecture sans sudo.</p>
+    <a class="button-small" href="system.php">Ouvrir System</a>
 </section>
 <?php render_footer(); ?>

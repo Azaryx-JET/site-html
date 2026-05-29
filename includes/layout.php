@@ -14,6 +14,7 @@ function render_header(string $title, string $active = ''): void
         'web.php' => ['Web Scan', 'web'],
         'osint.php' => ['OSINT', 'osint'],
         'blue.php' => ['Blue Team', 'blue'],
+        'system.php' => ['System', 'system'],
         'reports.php' => ['Reports', 'reports'],
     ];
     ?>
@@ -41,7 +42,7 @@ function render_header(string $title, string $active = ''): void
                     <?php endforeach; ?>
                 </nav>
                 <div class="sidebar-footer">
-                    <span class="status-dot"></span> Session active
+                    <span><span class="status-dot"></span>Session active</span>
                     <a class="logout" href="logout.php">Déconnexion</a>
                 </div>
             </aside>

@@ -2,11 +2,9 @@
 
 declare(strict_types=1);
 
-if (session_status() !== PHP_SESSION_ACTIVE) {
-    session_start();
-}
-
 require_once __DIR__ . '/includes/helpers.php';
+
+start_secure_session();
 
 $config = load_config();
 $error = '';
@@ -16,7 +14,10 @@ if (!empty($_SESSION['auth'])) {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $password = (string) ($_POST['password'] ?? '');
+    if (!verify_csrf_token((string) ($_POST['csrf_token'] ?? ''))) {
+        $error = 'Session expirée, veuillez réessayer';
+    } else {
+        $password = (string) ($_POST['password'] ?? '');
     $hash = (string) ($config['password_hash'] ?? '');
 
     if ($hash !== '' && password_verify($password, $hash)) {
@@ -26,7 +27,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         redirect('menu.php');
     }
 
-    $error = 'Mot de passe incorrect';
+        $error = 'Mot de passe incorrect';
+    }
 }
 ?>
 <!doctype html>
@@ -53,6 +55,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         <form method="post" autocomplete="off" class="login-form">
             <label for="password">Mot de passe</label>
+            <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
             <input id="password" name="password" type="password" required autofocus>
             <button type="submit">Entrer</button>
         </form>
