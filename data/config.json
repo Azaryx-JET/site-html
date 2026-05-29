@@ -1,0 +1,10 @@
+{
+  "app_name": "CyberHub",
+  "password_hash": "$2y$12$.bfr7SpreQYiFdw353L/AO/iSn1VpsPyCNPbWfebgRQWNF2DbwDrW",
+  "local_only": true,
+  "allowed_domains": [
+    "localhost",
+    "cyberhub.local"
+  ],
+  "scan_timeout": 60
+}
